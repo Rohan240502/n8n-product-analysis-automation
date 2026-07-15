@@ -1,0 +1,498 @@
+{
+    "name": "Product Analysis — CSV Public Version",
+    "nodes": [{
+            "parameters": {
+                "jsCode": "// Accept either:\n// 1) { \"products\": [ ...rows ] }\n// 2) { \"data\": [ ...rows ] }\n// 3) a raw JSON array in the request body\n//\n// Useful input fields (aliases are supported):\n// product_id / productId / sku\n// product_name / product / name\n// category\n// date / order_date\n// quantity / units_sold\n// revenue / sales\n// cost / cogs\n// inventory / stock\n// rating\n// returns / returned_units\n// reorder_point\n\nconst request = items[0]?.json ?? {};\nconst body = request.body ?? request;\n\nlet rows;\nif (Array.isArray(body)) {\n  rows = body;\n} else if (Array.isArray(body.products)) {\n  rows = body.products;\n} else if (Array.isArray(body.data)) {\n  rows = body.data;\n} else {\n  throw new Error('Send a JSON array, {\"products\":[...]}, or {\"data\":[...]}.');\n}\n\nconst num = (value, fallback = 0) => {\n  if (value === null || value === undefined || value === '') return fallback;\n  const parsed = Number(String(value).replace(/[$,%]/g, '').trim());\n  return Number.isFinite(parsed) ? parsed : fallback;\n};\n\nconst clean = rows.map((r, index) => {\n  const productId =\n    r.product_id ?? r.productId ?? r.sku ?? r.id ?? `row-${index + 1}`;\n  const productName =\n    r.product_name ?? r.product ?? r.name ?? String(productId);\n  const quantity = num(r.quantity ?? r.units_sold ?? r.units ?? r.qty);\n  const revenue = num(r.revenue ?? r.sales ?? r.sales_amount);\n  const cost = num(r.cost ?? r.cogs ?? r.total_cost);\n  const inventory = num(r.inventory ?? r.stock ?? r.stock_level);\n  const returnedUnits = num(r.returns ?? r.returned_units ?? r.return_quantity);\n  const ratingValue = r.rating ?? r.average_rating;\n  const rating =\n    ratingValue === null || ratingValue === undefined || ratingValue === ''\n      ? null\n      : num(ratingValue);\n  const reorderPoint = num(r.reorder_point ?? r.reorderPoint, 10);\n  const rawDate = r.date ?? r.order_date ?? r.transaction_date ?? null;\n  const parsedDate = rawDate ? new Date(rawDate) : null;\n  const date =\n    parsedDate && !Number.isNaN(parsedDate.getTime())\n      ? parsedDate.toISOString().slice(0, 10)\n      : null;\n\n  return {\n    product_id: String(productId),\n    product_name: String(productName),\n    category: String(r.category ?? r.product_category ?? 'Uncategorized'),\n    date,\n    quantity,\n    revenue,\n    cost,\n    inventory,\n    returned_units: returnedUnits,\n    rating,\n    reorder_point: reorderPoint,\n  };\n});\n\nif (!clean.length) {\n  throw new Error('The dataset contains no rows.');\n}\n\nconst byProduct = new Map();\nconst monthly = new Map();\n\nfor (const row of clean) {\n  const key = row.product_id;\n  const current = byProduct.get(key) ?? {\n    product_id: row.product_id,\n    product_name: row.product_name,\n    category: row.category,\n    units_sold: 0,\n    revenue: 0,\n    cost: 0,\n    gross_profit: 0,\n    inventory: row.inventory,\n    returned_units: 0,\n    rating_total: 0,\n    rating_count: 0,\n    reorder_point: row.reorder_point,\n  };\n\n  current.units_sold += row.quantity;\n  current.revenue += row.revenue;\n  current.cost += row.cost;\n  current.gross_profit += row.revenue - row.cost;\n  current.inventory = row.inventory;\n  current.returned_units += row.returned_units;\n  current.reorder_point = row.reorder_point;\n\n  if (row.rating !== null) {\n    current.rating_total += row.rating;\n    current.rating_count += 1;\n  }\n\n  byProduct.set(key, current);\n\n  if (row.date) {\n    const month = row.date.slice(0, 7);\n    const m = monthly.get(month) ?? {\n      month,\n      revenue: 0,\n      cost: 0,\n      gross_profit: 0,\n      units_sold: 0,\n      returned_units: 0,\n    };\n    m.revenue += row.revenue;\n    m.cost += row.cost;\n    m.gross_profit += row.revenue - row.cost;\n    m.units_sold += row.quantity;\n    m.returned_units += row.returned_units;\n    monthly.set(month, m);\n  }\n}\n\nconst round = (v, digits = 2) => Number(v.toFixed(digits));\n\nconst products = [...byProduct.values()].map((p) => ({\n  product_id: p.product_id,\n  product_name: p.product_name,\n  category: p.category,\n  units_sold: round(p.units_sold),\n  revenue: round(p.revenue),\n  cost: round(p.cost),\n  gross_profit: round(p.gross_profit),\n  gross_margin_pct: p.revenue ? round((p.gross_profit / p.revenue) * 100) : 0,\n  average_selling_price: p.units_sold ? round(p.revenue / p.units_sold) : 0,\n  inventory: round(p.inventory),\n  returned_units: round(p.returned_units),\n  return_rate_pct: p.units_sold\n    ? round((p.returned_units / p.units_sold) * 100)\n    : 0,\n  average_rating: p.rating_count\n    ? round(p.rating_total / p.rating_count)\n    : null,\n  reorder_point: round(p.reorder_point),\n}));\n\nconst totals = products.reduce(\n  (acc, p) => {\n    acc.revenue += p.revenue;\n    acc.cost += p.cost;\n    acc.gross_profit += p.gross_profit;\n    acc.units_sold += p.units_sold;\n    acc.returned_units += p.returned_units;\n    acc.inventory += p.inventory;\n    if (p.average_rating !== null) {\n      acc.rating_total += p.average_rating;\n      acc.rating_count += 1;\n    }\n    return acc;\n  },\n  {\n    revenue: 0,\n    cost: 0,\n    gross_profit: 0,\n    units_sold: 0,\n    returned_units: 0,\n    inventory: 0,\n    rating_total: 0,\n    rating_count: 0,\n  }\n);\n\nconst summary = {\n  row_count: clean.length,\n  product_count: products.length,\n  total_revenue: round(totals.revenue),\n  total_cost: round(totals.cost),\n  gross_profit: round(totals.gross_profit),\n  gross_margin_pct: totals.revenue\n    ? round((totals.gross_profit / totals.revenue) * 100)\n    : 0,\n  units_sold: round(totals.units_sold),\n  average_selling_price: totals.units_sold\n    ? round(totals.revenue / totals.units_sold)\n    : 0,\n  returned_units: round(totals.returned_units),\n  return_rate_pct: totals.units_sold\n    ? round((totals.returned_units / totals.units_sold) * 100)\n    : 0,\n  inventory_units: round(totals.inventory),\n  average_product_rating: totals.rating_count\n    ? round(totals.rating_total / totals.rating_count)\n    : null,\n};\n\nconst topRevenueProducts = [...products]\n  .sort((a, b) => b.revenue - a.revenue)\n  .slice(0, 10);\n\nconst topProfitProducts = [...products]\n  .sort((a, b) => b.gross_profit - a.gross_profit)\n  .slice(0, 10);\n\nconst lowMarginProducts = products\n  .filter((p) => p.revenue > 0 && p.gross_margin_pct < 20)\n  .sort((a, b) => a.gross_margin_pct - b.gross_margin_pct);\n\nconst highReturnProducts = products\n  .filter((p) => p.units_sold > 0 && p.return_rate_pct >= 10)\n  .sort((a, b) => b.return_rate_pct - a.return_rate_pct);\n\nconst lowStockProducts = products\n  .filter((p) => p.inventory <= p.reorder_point)\n  .sort((a, b) => a.inventory - b.inventory);\n\nconst lowRatedProducts = products\n  .filter((p) => p.average_rating !== null && p.average_rating < 3.5)\n  .sort((a, b) => a.average_rating - b.average_rating);\n\nconst monthlyTrend = [...monthly.values()]\n  .sort((a, b) => a.month.localeCompare(b.month))\n  .map((m) => ({\n    month: m.month,\n    revenue: round(m.revenue),\n    cost: round(m.cost),\n    gross_profit: round(m.gross_profit),\n    gross_margin_pct: m.revenue\n      ? round((m.gross_profit / m.revenue) * 100)\n      : 0,\n    units_sold: round(m.units_sold),\n    returned_units: round(m.returned_units),\n    return_rate_pct: m.units_sold\n      ? round((m.returned_units / m.units_sold) * 100)\n      : 0,\n  }));\n\nreturn [\n  {\n    json: {\n      status: 'success',\n      generated_at: new Date().toISOString(),\n      summary,\n      alerts: {\n        low_stock_count: lowStockProducts.length,\n        low_margin_count: lowMarginProducts.length,\n        high_return_count: highReturnProducts.length,\n        low_rating_count: lowRatedProducts.length,\n      },\n      dashboard: {\n        top_revenue_products: topRevenueProducts,\n        top_profit_products: topProfitProducts,\n        monthly_trend: monthlyTrend,\n      },\n      exceptions: {\n        low_stock_products: lowStockProducts,\n        low_margin_products: lowMarginProducts,\n        high_return_products: highReturnProducts,\n        low_rated_products: lowRatedProducts,\n      },\n      product_detail: products,\n    },\n  },\n];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1152, -416
+            ],
+            "id": "0cd874f9-2dea-44f0-afba-4c944d7e8755",
+            "name": "Analyze Product Data"
+        },
+        {
+            "parameters": {
+                "respondWith": "json",
+                "responseBody": "={{ $json }}",
+                "options": {
+                    "responseCode": 200
+                }
+            },
+            "type": "n8n-nodes-base.respondToWebhook",
+            "typeVersion": 1.4,
+            "position": [
+                1472, -416
+            ],
+            "id": "b596706f-9a44-4206-95ce-ac4530995fde",
+            "name": "Return Dashboard Data"
+        },
+        {
+            "parameters": {
+                "jsCode": "const data = $input.first().json;\n\nreturn data.product_detail.map(product => ({\n  json: {\n    generated_at: data.generated_at,\n    ...product\n  }\n}));"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1392, -256
+            ],
+            "id": "abe86bab-89af-4e06-91fc-ba0eaf9c0c9f",
+            "name": "Prepare Product Rows"
+        },
+        {
+            "parameters": {
+                "jsCode": "const data = $input.first().json;\n\nreturn data.dashboard.monthly_trend.map(row => ({\n  json: {\n    generated_at: data.generated_at,\n    ...row\n  }\n}));"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                1392, -576
+            ],
+            "id": "02653e40-91aa-41f7-8e4c-30e0789df342",
+            "name": "Prepare Montly Trend"
+        },
+        {
+            "parameters": {
+                "operation": "appendOrUpdate",
+                "documentId": {
+                    "__rl": true,
+                    "value": "",
+                    "mode": "url"
+                },
+                "sheetName": {
+                    "__rl": true,
+                    "value": "product_detail",
+                    "mode": "name"
+                },
+                "columns": {
+                    "mappingMode": "autoMapInputData",
+                    "value": {},
+                    "matchingColumns": [
+                        "product_id"
+                    ],
+                    "schema": [{
+                            "id": "generated_at",
+                            "displayName": "generated_at",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "product_id",
+                            "displayName": "product_id",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true,
+                            "removed": false
+                        },
+                        {
+                            "id": "product_name",
+                            "displayName": "product_name",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "category",
+                            "displayName": "category",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "units_sold",
+                            "displayName": "units_sold",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "revenue",
+                            "displayName": "revenue",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "cost",
+                            "displayName": "cost",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "gross_profit",
+                            "displayName": "gross_profit",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "gross_margin_pct",
+                            "displayName": "gross_margin_pct",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "average_selling_price",
+                            "displayName": "average_selling_price",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "inventory",
+                            "displayName": "inventory",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "returned_units",
+                            "displayName": "returned_units",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "return_rate_pct",
+                            "displayName": "return_rate_pct",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "average_rating",
+                            "displayName": "average_rating",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "reorder_point",
+                            "displayName": "reorder_point",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        }
+                    ],
+                    "attemptToConvertTypes": false,
+                    "convertFieldsToString": false
+                },
+                "options": {}
+            },
+            "type": "n8n-nodes-base.googleSheets",
+            "typeVersion": 4.7,
+            "position": [
+                1600, -256
+            ],
+            "id": "fdd7a3e9-e427-430b-a139-c53d4e9af245",
+            "name": "Save Product Details"
+        },
+        {
+            "parameters": {
+                "operation": "appendOrUpdate",
+                "documentId": {
+                    "__rl": true,
+                    "value": "",
+                    "mode": "url"
+                },
+                "sheetName": {
+                    "__rl": true,
+                    "value": 1682793090,
+                    "mode": "list",
+                    "cachedResultName": "monthly_trend"
+                },
+                "columns": {
+                    "mappingMode": "autoMapInputData",
+                    "value": {},
+                    "matchingColumns": [
+                        "month"
+                    ],
+                    "schema": [{
+                            "id": "generated_at",
+                            "displayName": "generated_at",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "month",
+                            "displayName": "month",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true,
+                            "removed": false
+                        },
+                        {
+                            "id": "revenue",
+                            "displayName": "revenue",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "cost",
+                            "displayName": "cost",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "gross_profit",
+                            "displayName": "gross_profit",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "gross_margin_pct",
+                            "displayName": "gross_margin_pct",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "units_sold",
+                            "displayName": "units_sold",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "returned_units",
+                            "displayName": "returned_units",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        },
+                        {
+                            "id": "return_rate_pct",
+                            "displayName": "return_rate_pct",
+                            "required": false,
+                            "defaultMatch": false,
+                            "display": true,
+                            "type": "string",
+                            "canBeUsedToMatch": true
+                        }
+                    ],
+                    "attemptToConvertTypes": false,
+                    "convertFieldsToString": false
+                },
+                "options": {}
+            },
+            "type": "n8n-nodes-base.googleSheets",
+            "typeVersion": 4.7,
+            "position": [
+                1600, -576
+            ],
+            "id": "f5a22a34-2d85-416b-b3fd-d34604707a90",
+            "name": "Save Monthly Trend"
+        },
+        {
+            "parameters": {
+                "content": "## Product Analysis Automation\nProcesses product CSV data, calculates performance metrics, updates Google Sheets, and returns dashboard-ready insights.",
+                "height": 640,
+                "width": 1296,
+                "color": 4
+            },
+            "type": "n8n-nodes-base.stickyNote",
+            "position": [
+                512, -688
+            ],
+            "typeVersion": 1,
+            "id": "e513261c-72ee-4932-a479-512deb789143",
+            "name": "Sticky Note",
+            "disabled": true
+        },
+        {
+            "parameters": {
+                "httpMethod": "POST",
+                "path": "product-analysis-upload",
+                "responseMode": "responseNode",
+                "options": {
+                    "rawBody": true
+                }
+            },
+            "type": "n8n-nodes-base.webhook",
+            "typeVersion": 2.1,
+            "position": [
+                560, -512
+            ],
+            "id": "40d65082-f112-4e4c-9d9e-b8cbb2fb7a12",
+            "name": "Receive Product File"
+        },
+        {
+            "parameters": {
+                "options": {}
+            },
+            "type": "n8n-nodes-base.extractFromFile",
+            "typeVersion": 1.1,
+            "position": [
+                720, -416
+            ],
+            "id": "7b38c9a6-d8be-4433-a372-86f4b5d8856a",
+            "name": "Extract from File"
+        },
+        {
+            "parameters": {
+                "jsCode": "const rows = $input\n  .all()\n  .map(item => item.json.row ?? item.json)\n  .filter(row => Object.keys(row).length > 0);\n\nif (rows.length === 0) {\n  throw new Error('The CSV file contains no product rows.');\n}\n\nreturn [\n  {\n    json: {\n      products: rows,\n    },\n  },\n];"
+            },
+            "type": "n8n-nodes-base.code",
+            "typeVersion": 2,
+            "position": [
+                944, -416
+            ],
+            "id": "e000e0d5-fd4a-4d0f-9189-cb4e5cfaa452",
+            "name": "Create Products Array"
+        },
+        {
+            "parameters": {
+                "content": "## Sample CSV\nUse the example dataset located at:\n`examples/product_showcase_dataset.csv`\n\nUpdate the upload command with your own n8n webhook URL.",
+                "height": 624,
+                "width": 1152
+            },
+            "type": "n8n-nodes-base.stickyNote",
+            "position": [-880, -704],
+            "typeVersion": 1,
+            "id": "2d4f4f1b-d13a-434a-ad04-03ddd874b9e1",
+            "name": "Sticky Note2"
+        },
+        {
+            "parameters": {
+                "content": "# CSV Dataset\n## ↓\n# PowerShell Upload\n## ↓\n# n8n Production Webhook\n## ↓\n# Extract From File\n## ↓\n# Create Products Array\n## ↓\n# Analyze Product Data\n\n## ├── Product Summary → `product_detail`\n## └── Monthly Summary → `monthly_trend`\n\n# ↓\n# Google Sheets\n## ↓\n# Looker Studio Dashboard",
+                "height": 960,
+                "width": 528
+            },
+            "type": "n8n-nodes-base.stickyNote",
+            "position": [-1584, -880],
+            "typeVersion": 1,
+            "id": "39821f20-011b-4e0f-baf6-dc04824aca41",
+            "name": "Sticky Note3"
+        }
+    ],
+    "pinData": {},
+    "connections": {
+        "Analyze Product Data": {
+            "main": [
+                [{
+                        "node": "Return Dashboard Data",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Prepare Product Rows",
+                        "type": "main",
+                        "index": 0
+                    },
+                    {
+                        "node": "Prepare Montly Trend",
+                        "type": "main",
+                        "index": 0
+                    }
+                ]
+            ]
+        },
+        "Prepare Product Rows": {
+            "main": [
+                [{
+                    "node": "Save Product Details",
+                    "type": "main",
+                    "index": 0
+                }]
+            ]
+        },
+        "Prepare Montly Trend": {
+            "main": [
+                [{
+                    "node": "Save Monthly Trend",
+                    "type": "main",
+                    "index": 0
+                }]
+            ]
+        },
+        "Receive Product File": {
+            "main": [
+                [{
+                    "node": "Extract from File",
+                    "type": "main",
+                    "index": 0
+                }]
+            ]
+        },
+        "Extract from File": {
+            "main": [
+                [{
+                    "node": "Create Products Array",
+                    "type": "main",
+                    "index": 0
+                }]
+            ]
+        },
+        "Create Products Array": {
+            "main": [
+                [{
+                    "node": "Analyze Product Data",
+                    "type": "main",
+                    "index": 0
+                }]
+            ]
+        }
+    },
+    "active": false,
+    "settings": {
+        "executionOrder": "v1",
+        "binaryMode": "separate",
+        "availableInMCP": false
+    },
+    "nodeGroups": [],
+    "tags": []
+}
